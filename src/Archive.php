@@ -285,34 +285,85 @@ abstract class Archive implements ArchiveInterface
     {
         $this->useContainerDir = (bool)$bool;
     }
-    
+
     /**
      * Add a large file from the given path
      *
-     * @param  string $name Name of file in archive (including directory path).
-     * @param  string $path Path to file on disk (note: paths should be encoded using
+     * @param string $name Name of file in archive (including directory path).
+     * @param string $path Path to file on disk (note: paths should be encoded using
      *                      UNIX-style forward slashes -- e.g '/path/to/some/file').
-     * @param  array  $opt  Map of file options (see above for list).
+     * @param array $opt Map of file options (see above for list).
      *
      * @return void
+     * @throws ArchiveException
      */
     protected function addLargeFile($name, $path, array $opt = [])
     {
+        $fileSize = filesize($path);
+
         // send file header
-        $this->initFileStreamTransfer($name, filesize($path), $opt);
-        
+        $this->initFileStreamTransfer($name, $fileSize, $opt);
+
         // open input file
         $fh = fopen($path, 'rb');
-        
-        // send file blocks
-        while ($data = fread($fh, $this->blockSize)) {
-            // send data
-            $this->streamFilePart($data);
+        if ($fh === false) {
+            throw new ArchiveException("Cannot open file: $path");
         }
-        
+
+        // Optimize block size for very large files (>100MB use larger blocks)
+        $optimizedBlockSize = ($fileSize > 100 * 1024 * 1024) ? 1024 * 1024 : $this->blockSize;
+
+        // send file blocks - ensure we read the entire file
+        $bytesRead = 0;
+        while ($bytesRead < $fileSize && !feof($fh)) {
+            $readSize = min($optimizedBlockSize, $fileSize - $bytesRead);
+            $data = fread($fh, $readSize);
+
+            if ($data === false) {
+                break; // Read error
+            }
+
+            if ($data === '') {
+                // Sometimes fread returns empty string without EOF, retry a few times
+                $retries = 0;
+                while ($data === '' && $retries < 3 && !feof($fh) && $bytesRead < $fileSize) {
+                    usleep(1000); // Wait 1ms
+                    $data = fread($fh, $readSize);
+                    $retries++;
+                }
+
+                if ($data === '') {
+                    break; // Still empty after retries
+                }
+            }
+
+            $dataLen = strlen($data);
+            if ($dataLen > 0) {
+                $bytesRead += $dataLen;
+                // send data
+                $this->streamFilePart($data);
+
+                // For very large files, force flush output buffers periodically
+                if ($fileSize > 100 * 1024 * 1024 && ($bytesRead % (10 * 1024 * 1024)) === 0) {
+                    if (ob_get_level()) {
+                        ob_flush();
+                    }
+                    flush();
+                }
+            } else {
+                // Zero-length read, avoid infinite loop
+                break;
+            }
+        }
+
+        // Verify we read the complete file
+        if ($bytesRead < $fileSize) {
+            error_log("Warning: Only read $bytesRead of $fileSize bytes from $path");
+        }
+
         // close input file
         fclose($fh);
-        
+
         // complete the file stream
         $this->completeFileStream();
     }

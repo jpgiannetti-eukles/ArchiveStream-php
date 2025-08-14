@@ -317,18 +317,24 @@ class ZipArchive extends Archive
         // gmp
         if (is_resource($value) || $value instanceof \GMP) {
             $hex = str_pad(gmp_strval($value, 16), 16, '0', STR_PAD_LEFT);
-            
+
             $high = $this->gmpConvert(substr($hex, 0, 8), 16, 10);
             $low  = $this->gmpConvert(substr($hex, 8, 8), 16, 10);
         } // int
         else {
+            // Force use of GMP for large numbers to avoid precision loss
+            if (is_float($value) || $value > PHP_INT_MAX) {
+                $gmpValue = gmp_init((string)$value);
+                return $this->int64Split($gmpValue);
+            }
+
             $left  = 0xffffffff00000000;
             $right = 0x00000000ffffffff;
-            
-            $high = ($value & $left) >> 32;
-            $low  = $value & $right;
+
+            $high = intval(($value & $left) >> 32);
+            $low  = intval($value & $right);
         }
-        
+
         return [$low, $high];
     }
     
